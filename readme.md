@@ -1,12 +1,18 @@
 # 1. Установите Miniconda (если ещё не стоит)
+
 wget https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh
+
 bash Miniconda3-latest-Linux-x86_64.sh -b -p $HOME/miniconda3
+
 source $HOME/miniconda3/bin/activate
+
 conda init bash
+
 exec bash
 
 # 2. Создайте окружение
 conda create -n fenicsx -c conda-forge python=3.11 -y
+
 conda activate fenicsx
 
 # 3. Установите зависимости
