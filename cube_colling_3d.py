@@ -4,12 +4,16 @@ import gmsh
 import meshio
 import numpy as np
 import tempfile
+import dolfinx
 from mpi4py import MPI
 from dolfinx import fem, io
 from dolfinx.fem.petsc import LinearProblem
 import ufl
 import pyvista
 from dolfinx.plot import vtk_mesh
+import basix
+import basix.ufl
+from petsc4py import PETSc
 
 # ------------------------------
 # 1. Генерация геометрии и сетки в Gmsh → сохранение в .msh
@@ -98,8 +102,14 @@ print(f"✅ Mesh loaded: {domain.topology.index_map(3).size_local} tetrahedra")
 # ------------------------------
 # 3–8. Расчёт термонапряжений (без изменений)
 # ------------------------------
-V = fem.VectorFunctionSpace(domain, ("Lagrange", 1))
-W = fem.FunctionSpace(domain, ("DG", 0))
+
+# Векторное пространство (перемещения)
+element_u = basix.ufl.element("Lagrange", domain.topology.cell_name(), 1, shape=(domain.geometry.dim,))
+V = fem.functionspace(domain, element_u)
+
+# Скалярное пространство (напряжения)
+element_s = basix.ufl.element("Discontinuous Lagrange", domain.topology.cell_name(), 0)
+W = fem.functionspace(domain, element_s)
 
 T_initial, T_final = 1220.0, 20.0
 DeltaT = T_final - T_initial
@@ -110,20 +120,64 @@ mu = E_at_20 / (2 * (1 + nu))
 alpha_avg = 6.0e-6  # ← ЗАМЕНИТЕ НА ВАШ КТР
 eps_qtz_vol = 0.008
 
+# --- Материал и форма ---
 u = ufl.TrialFunction(V)
 v = ufl.TestFunction(V)
+
+dx = ufl.Measure("dx", domain=domain)
+
+alpha_const = fem.Constant(domain, alpha_avg)
+DeltaT_const = fem.Constant(domain, DeltaT)
+eps_qtz_const = fem.Constant(domain, eps_qtz_vol / 3.0)
+
 eps = 0.5 * (ufl.nabla_grad(u) + ufl.nabla_grad(u).T)
 I = ufl.Identity(3)
-eps_total = (alpha_avg * DeltaT + eps_qtz_vol / 3.0) * I
+eps_total = alpha_const * DeltaT_const * I + eps_qtz_const * I
+
+
+# Stress tensor with eigenstrain: sigma = C:(eps - eps_total)
 sigma = lam * ufl.tr(eps - eps_total) * I + 2 * mu * (eps - eps_total)
 
-a = ufl.inner(sigma, ufl.sym(ufl.nabla_grad(v))) * ufl.dx
-L = fem.Constant(domain, 0.0) * ufl.dot(v, v) * ufl.dx
+a = ufl.inner(sigma, ufl.sym(ufl.nabla_grad(v))) * dx
+zero = fem.Constant(domain, 0.0)
+sigma_eigen = lam * ufl.tr(eps_total) * I + 2 * mu * eps_total
+L = ufl.inner(sigma_eigen, ufl.sym(ufl.nabla_grad(v))) * dx
 
-problem = LinearProblem(a, L, bcs=[], petsc_options={"ksp_type": "cg", "pc_type": "gamg"})
-u_sol = problem.solve()
+# ------------------------------
+# Решение линейной системы — FIXED for Dolfinx 0.10.0
+# ------------------------------
+# Increased JIT compilation timeout to prevent timeout errors
+# dolfinx.jit.set_jit_parameters(timeout=300)  # Set timeout to 300 seconds using current API
 
+a_form = fem.form(a)
+L_form = fem.form(L)
+
+A = fem.petsc.assemble_matrix(a_form, bcs=[])
+A.assemble()
+b = fem.petsc.assemble_vector(L_form)
+fem.petsc.apply_lifting(b, [a_form], [[]])
+b.ghostUpdate(addv=PETSc.InsertMode.ADD, mode=PETSc.ScatterMode.REVERSE)
+fem.petsc.set_bc(b, [])
+
+u_sol = fem.Function(V)
+
+solver = PETSc.KSP().create(domain.comm)
+solver.setOperators(A)
+solver.setType("cg")
+solver.getPC().setType("gamg")
+solver.setTolerances(rtol=1e-8)
+solver.setFromOptions()
+
+solver.solve(b, u_sol.x.petsc_vec)
+u_sol.x.scatter_forward()
+
+solver.destroy()
+A.destroy()
+b.destroy()
+
+# ------------------------------
 # Напряжения фон Мизеса
+# ------------------------------
 sigma_vm_expr = fem.Expression(
     ufl.sqrt(0.5 * (
         (sigma[0,0]-sigma[1,1])**2 + (sigma[1,1]-sigma[2,2])**2 + (sigma[2,2]-sigma[0,0])**2 +
